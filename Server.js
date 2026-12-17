@@ -1,4 +1,3 @@
-```javascript
 const http = require('http');
 const { WebSocketServer } = require('ws');
 
@@ -180,4 +179,3 @@ wss.on('connection', (ws) => {
 server.listen(PORT, () => {
   console.log(`Rust Mobile WS server listening on port ${PORT} (max ${MAX_PLAYERS} players, admins: Yt_Biba, Yt_Boba)`);
 });
-```

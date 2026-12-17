@@ -1,16 +1,22 @@
+```javascript
 const http = require('http');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 50;
 
-const players = new Map(); // id -> { id, nick, lvl, adm, x, y, z, yaw, held, ws }
-const builds = [];         // list of placed building pieces
+// Строгий список единственных двух админов (без учёта регистра)
+const ADMINS = new Set(['yt_biba', 'yt_boba']);
+const isAdminNick = (nick) => ADMINS.has(String(nick || '').trim().toLowerCase());
+
+const players = new Map(); // id -> { id, nick, nickKey, lvl, adm, x, y, z, yaw, held, armor, ws }
+const activeNicks = new Set(); // lowercase nicknames currently online (no duplicates allowed)
+const builds = []; // list of placed building pieces
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end(`Rust Mobile Server OK | Online: ${players.size}/${MAX_PLAYERS}`);
+  res.end(`Rust Mobile Server OK | Online: ${players.size}/${MAX_PLAYERS} | Admins: Yt_Biba, Yt_Boba`);
 });
 
 const wss = new WebSocketServer({ server });
@@ -24,50 +30,127 @@ function broadcast(data, exceptId = null) {
   }
 }
 
+function serializePlayer(p) {
+  return {
+    id: p.id,
+    nick: p.nick,
+    lvl: p.lvl,
+    adm: p.adm,
+    x: p.x,
+    y: p.y,
+    z: p.z,
+    yaw: p.yaw,
+    held: p.held,
+    armor: p.armor,
+  };
+}
+
 wss.on('connection', (ws) => {
   if (players.size >= MAX_PLAYERS) {
-    ws.send(JSON.stringify({ type: 'error', msg: 'Сервер заполнен (50/50)' }));
+    ws.send(JSON.stringify({ type: 'error', code: 'SERVER_FULL', msg: 'Сервер заполнен (50/50)' }));
     ws.close();
     return;
   }
 
   const id = nextId++;
+  let joined = false;
   const player = {
     id,
-    nick: `Игрок_${id}`,
+    nick: '',
+    nickKey: '',
     lvl: 1,
     adm: false,
-    x: 0, y: 2, z: 0, yaw: 0, held: 'rock',
+    x: 0,
+    y: 2,
+    z: 0,
+    yaw: 0,
+    held: 'rock',
+    armor: 'none',
     ws,
   };
-  players.set(id, player);
-
-  // Send welcome packet with player id, online list, and existing buildings
-  const existing = [];
-  for (const [pid, p] of players.entries()) {
-    if (pid !== id) {
-      existing.push({ id: pid, nick: p.nick, lvl: p.lvl, adm: p.adm, x: p.x, y: p.y, z: p.z, yaw: p.yaw, held: p.held });
-    }
-  }
-  ws.send(JSON.stringify({ type: 'welcome', id, online: players.size, max: MAX_PLAYERS, players: existing, builds }));
 
   ws.on('message', (buf) => {
     let msg;
     try { msg = JSON.parse(buf.toString()); } catch { return; }
 
     if (msg.type === 'join') {
-      player.nick = String(msg.nick || player.nick).slice(0, 18);
+      const rawNick = String(msg.nick || '').trim().slice(0, 18);
+      const nickKey = rawNick.toLowerCase();
+
+      if (rawNick.length < 2) {
+        ws.send(JSON.stringify({ type: 'error', code: 'BAD_NICK', msg: 'Ник слишком короткий (минимум 2 символа)' }));
+        ws.close();
+        return;
+      }
+
+      // Жёсткий запрет одинаковых ников (один ник нельзя использовать дважды одновременно)
+      if (activeNicks.has(nickKey) && nickKey !== player.nickKey) {
+        ws.send(JSON.stringify({ type: 'error', code: 'NICK_TAKEN', msg: `Ник «${rawNick}» уже занят на сервере!` }));
+        ws.close();
+        return;
+      }
+
+      if (joined && player.nickKey) activeNicks.delete(player.nickKey);
+
+      player.nick = rawNick;
+      player.nickKey = nickKey;
       player.lvl = Number(msg.lvl) || 1;
-      player.adm = !!msg.adm;
-      broadcast({ type: 'player_join', id, nick: player.nick, lvl: player.lvl, adm: player.adm, online: players.size }, id);
-      broadcast({ type: 'chat', sys: true, text: `${player.nick} зашёл на сервер (${players.size}/${MAX_PLAYERS})` });
-    } else if (msg.type === 'move') {
+      player.adm = isAdminNick(rawNick); // только сервер решает, кто админ
+      player.x = +msg.x || 0;
+      player.y = +msg.y || 2;
+      player.z = +msg.z || 0;
+      player.yaw = +msg.yaw || 0;
+      player.held = String(msg.held || 'rock');
+      player.armor = String(msg.armor || 'none');
+
+      activeNicks.add(nickKey);
+      players.set(id, player);
+      joined = true;
+
+      const existing = [];
+      for (const [pid, p] of players.entries()) {
+        if (pid !== id) existing.push(serializePlayer(p));
+      }
+
+      ws.send(JSON.stringify({
+        type: 'welcome',
+        id,
+        adm: player.adm,
+        online: players.size,
+        max: MAX_PLAYERS,
+        players: existing,
+        builds,
+      }));
+
+      broadcast({ type: 'join', ...serializePlayer(player), online: players.size }, id);
+      broadcast({
+        type: 'chat',
+        sys: true,
+        text: `${player.adm ? '👑 ' : ''}${player.nick} зашёл на сервер (${players.size}/${MAX_PLAYERS})`,
+      });
+      return;
+    }
+
+    if (!joined) return;
+
+    if (msg.type === 'move') {
       player.x = +msg.x || 0;
       player.y = +msg.y || 0;
       player.z = +msg.z || 0;
       player.yaw = +msg.yaw || 0;
-      player.held = String(msg.held || 'rock');
-      broadcast({ type: 'move', id, x: player.x, y: player.y, z: player.z, yaw: player.yaw, held: player.held }, id);
+      if (msg.held) player.held = String(msg.held);
+      if (msg.armor) player.armor = String(msg.armor);
+      broadcast({
+        type: 'move',
+        id,
+        nick: player.nick,
+        x: player.x,
+        y: player.y,
+        z: player.z,
+        yaw: player.yaw,
+        held: player.held,
+        armor: player.armor,
+      }, id);
     } else if (msg.type === 'chat') {
       const text = String(msg.text || '').trim().slice(0, 160);
       if (!text) return;
@@ -85,12 +168,16 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
-    players.delete(id);
-    broadcast({ type: 'player_leave', id, online: players.size });
-    broadcast({ type: 'chat', sys: true, text: `${player.nick} вышел (${players.size}/${MAX_PLAYERS})` });
+    if (joined) {
+      activeNicks.delete(player.nickKey);
+      players.delete(id);
+      broadcast({ type: 'leave', id, nick: player.nick, online: players.size });
+      broadcast({ type: 'chat', sys: true, text: `${player.nick} вышел (${players.size}/${MAX_PLAYERS})` });
+    }
   });
 });
 
 server.listen(PORT, () => {
-  console.log(`Rust Mobile WS server listening on port ${PORT} (max ${MAX_PLAYERS} players)`);
+  console.log(`Rust Mobile WS server listening on port ${PORT} (max ${MAX_PLAYERS} players, admins: Yt_Biba, Yt_Boba)`);
 });
+```

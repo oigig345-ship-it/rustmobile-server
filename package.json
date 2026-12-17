@@ -1,0 +1,12 @@
+{
+  "name": "rust-mobile-server",
+  "version": "1.0.0",
+  "description": "WebSocket multiplayer server for Rust Mobile (up to 50 players)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

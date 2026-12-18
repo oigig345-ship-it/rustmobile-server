@@ -11,6 +11,8 @@ const isAdminNick = (nick) => ADMINS.has(String(nick || '').trim().toLowerCase()
 const players = new Map(); // id -> { id, nick, nickKey, lvl, adm, x, y, z, yaw, held, armor, ws }
 const activeNicks = new Set(); // lowercase nicknames currently online (no duplicates allowed)
 const builds = []; // list of placed building pieces
+const deathBags = new Map(); // bagId -> { id, x, y, z, items, owner }
+let nextBagId = 1;
 let nextId = 1;
 
 const server = http.createServer((req, res) => {
@@ -119,6 +121,7 @@ wss.on('connection', (ws) => {
         max: MAX_PLAYERS,
         players: existing,
         builds,
+        bags: Array.from(deathBags.values()),
       }));
 
       broadcast({ type: 'join', ...serializePlayer(player), online: players.size }, id);
@@ -158,6 +161,64 @@ wss.on('connection', (ws) => {
       builds.push(msg.data);
       if (builds.length > 2000) builds.shift();
       broadcast({ type: 'build', id, data: msg.data }, id);
+    } else if (msg.type === 'damage' && msg.to) {
+      const target = players.get(Number(msg.to));
+      if (target && target.ws.readyState === 1) {
+        const dmg = Math.max(1, Math.min(200, Number(msg.dmg) || 0));
+        target.ws.send(JSON.stringify({
+          type: 'damage',
+          fromId: id,
+          from: player.nick,
+          dmg,
+          weapon: String(msg.weapon || 'Оружие').slice(0, 32),
+          dist: String(msg.dist || '—').slice(0, 16),
+        }));
+      }
+    } else if (msg.type === 'kill') {
+      const killer = String(msg.killer || 'Игрок').slice(0, 20);
+      const victim = String(msg.victim || player.nick).slice(0, 20);
+      const weapon = String(msg.weapon || 'Оружие').slice(0, 32);
+      const dist = String(msg.dist || '—').slice(0, 16);
+      broadcast({
+        type: 'chat',
+        sys: true,
+        text: `☠ ${killer} убил ${victim} (${weapon}, ${dist})`,
+      });
+    } else if (msg.type === 'loot_drop' && Array.isArray(msg.items) && msg.items.length) {
+      const bag = {
+        id: nextBagId++,
+        owner: player.nick,
+        x: +msg.x || 0,
+        y: +msg.y || 1,
+        z: +msg.z || 0,
+        items: msg.items.slice(0, 48),
+      };
+      deathBags.set(bag.id, bag);
+      if (deathBags.size > 200) {
+        const firstKey = deathBags.keys().next().value;
+        deathBags.delete(firstKey);
+      }
+      broadcast({ type: 'loot_drop', bag });
+    } else if (msg.type === 'loot_take' && msg.bagId != null) {
+      const bid = Number(msg.bagId);
+      if (deathBags.has(bid)) {
+        deathBags.delete(bid);
+        broadcast({ type: 'loot_remove', bagId: bid });
+      }
+    } else if (msg.type === 'bag_give' && msg.to) {
+      const targetKey = String(msg.to).trim().toLowerCase();
+      for (const [, p] of players.entries()) {
+        if (p.nickKey === targetKey && p.ws.readyState === 1) {
+          p.ws.send(JSON.stringify({
+            type: 'bag_give',
+            from: player.nick,
+            name: String(msg.name || 'Спальник').slice(0, 20),
+            x: +msg.x || 0,
+            z: +msg.z || 0,
+          }));
+          break;
+        }
+      }
     } else if (msg.type === 'voice_sig' && msg.to) {
       const target = players.get(Number(msg.to));
       if (target && target.ws.readyState === 1) {
